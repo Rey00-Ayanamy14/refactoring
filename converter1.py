@@ -268,12 +268,11 @@ def compute_index_array(b1: np.ndarray, b2: np.ndarray) -> Optional[np.ndarray]:
     return idx
 
 def extract_date_from_name(name: str, regex: str) -> Optional[datetime]:
-    m = re.findall(regex, Path(name).stem)
-    if not m:
+    date_matches = re.findall(regex, Path(name).stem)
+    if not date_matches:
         return None
-    y, mo, d = m[0]
-    return datetime(int(y), int(mo), int(d))
-
+    year, month, day = date_matches[0]
+    return datetime(int(year), int(month), int(day))
 
 def open_and_warp_bands(
     zip_path: Path,
@@ -282,13 +281,12 @@ def open_and_warp_bands(
 ) -> Dict[int, gdal.Dataset]:
     """Открывает и трансформирует найденные каналы архива."""
     datasets: Dict[int, gdal.Dataset] = {}
-    for idx, internal in band_map.items():
-        src_ds = open_band_from_zip(zip_path, internal)
+    for idx, internal_path in band_map.items():
+        src_ds = open_band_from_zip(zip_path, internal_path)
         warped_ds = warp_to_target(src_ds, cfg)
         src_ds = None
         datasets[idx] = warped_ds
     return datasets
-
 
 def validate_dataset_grid(zip_path: Path, datasets: Dict[int, gdal.Dataset]) -> bool:
     """Проверяет, что размеры и геотрансформы всех каналов совпадают."""
@@ -417,15 +415,16 @@ def run_processing(cfg: ProcessingConfig) -> List[ArchiveResult]:
     all_results: List[ArchiveResult] = []
     with ProcessPoolExecutor(max_workers=cfg.processes) as executor:
         future_to_zip = {
-            executor.submit(process_one_archive, z, cfg): z for z in archives
+            executor.submit(process_one_archive, archive, cfg): archive
+            for archive in archives
         }
         for future in as_completed(future_to_zip):
-            z = future_to_zip[future]
+            archive = future_to_zip[future]
             try:
-                res = future.result()
-                all_results.extend(res)
+                archive_results = future.result()
+                all_results.extend(archive_results)
             except Exception as e:
-                print(f"[WARN] Ошибка при обработке {z.name}: {e}")
+                print(f"[WARN] Ошибка при обработке {archive.name}: {e}")
 
     if not all_results:
         print("[INFO] Не получено ни одного результата (все архивы пропущены).")
@@ -433,7 +432,6 @@ def run_processing(cfg: ProcessingConfig) -> List[ArchiveResult]:
 
     all_results.sort(key=lambda r: r.date)
     return all_results
-
 
 def save_results_to_json(results: List[ArchiveResult], path: Path = Path("results.json")):
     data = [
@@ -471,13 +469,13 @@ def _plot_index_series(ax, res_list: List[ArchiveResult]):
     if len(res_list) >= TREND_DEGREE + 1:
         coeffs = np.polyfit(dates_num, vals, deg=TREND_DEGREE)
         poly = np.poly1d(coeffs)
-        d_lin = np.linspace(dates_num.min(), dates_num.max(), TREND_SAMPLE_COUNT)
-        v_lin = poly(d_lin)
-        d_lin_dt = [datetime.fromordinal(int(d)) for d in d_lin]
+        trend_ordinals = np.linspace(dates_num.min(), dates_num.max(), TREND_SAMPLE_COUNT)
+        trend_values = poly(trend_ordinals)
+        trend_dates = [datetime.fromordinal(int(ordinal)) for ordinal in trend_ordinals]
 
         ax.plot(
-            d_lin_dt,
-            v_lin,
+            trend_dates,
+            trend_values,
             color="#1f77b4",
             linestyle=":",
             linewidth=1.5,

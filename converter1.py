@@ -242,9 +242,6 @@ def process_one_archive(zip_path: Path, cfg: ProcessingConfig) -> List[ArchiveRe
             datasets[idx] = warped_ds
     except Exception as e:
         print(f"[WARN] Пропуск {zip_path.name}: ошибка открытия/трансформации band: {e}")
-        # освобождаем всё, что успели создать
-        for ds in datasets.values():
-            ds = None
         return results
 
     # Проверяем совместимость размеров и геотрансформов (после Warp должны совпадать)
@@ -261,23 +258,17 @@ def process_one_archive(zip_path: Path, cfg: ProcessingConfig) -> List[ArchiveRe
                 f"[WARN] Пропуск {zip_path.name}: размеры каналов не совпадают "
                 f"(канал {i}: {ds.RasterXSize}x{ds.RasterYSize}, базовый: {base_w}x{base_h})"
             )
-            for d in datasets.values():
-                d = None
             return results
         if ds.GetGeoTransform() != base_gt:
             print(
                 f"[WARN] Пропуск {zip_path.name}: геотрансформы каналов не совпадают даже после Warp."
             )
-            for d in datasets.values():
-                d = None
             return results
 
     # Считаем окно обрезки по координатам в целевой СК
     window = compute_window_from_coords(base_ds, cfg)
     if window is None:
         print(f"[WARN] Пропуск {zip_path.name}: нет валидного окна обрезки")
-        for d in datasets.values():
-            d = None
         return results
 
     # Читаем окно для всех каналов
@@ -286,7 +277,7 @@ def process_one_archive(zip_path: Path, cfg: ProcessingConfig) -> List[ArchiveRe
         arrays[i] = read_array_window(ds, window)
 
     # Считаем индексы
-    for (i1, i2) in cfg.index_pairs:
+    for i1, i2 in cfg.index_pairs:
         if i1 not in arrays or i2 not in arrays:
             print(
                 f"[WARN] Пропуск индекса ({i1},{i2}) в {zip_path.name}: нет соответствующих каналов"
@@ -320,9 +311,6 @@ def process_one_archive(zip_path: Path, cfg: ProcessingConfig) -> List[ArchiveRe
                 mean_value=mean_val,
             )
         )
-
-    for ds in datasets.values():
-        ds = None
 
     return results
 
@@ -450,7 +438,6 @@ def plot_results(results: List[ArchiveResult]):
 def main():
     cfg = ProcessingConfig(
         root_folder=Path(r"Z:\Sentinel"),
-        zip_mask="*.zip",
         processes=8,
 
         # Каналы (по именам файлов в IMG_DATA)
@@ -464,7 +451,7 @@ def main():
         right=645100.00,
         bottom=6550000.00,
         top=6550100.00,
-        
+
         # left=641000.00,
         # right=641100.00,
         # bottom=6500000.00,
@@ -474,12 +461,6 @@ def main():
         index_pairs=[
             (0, 1),  # (RED, NIR) -> ((NIR - RED) / (NIR + RED))
         ],
-
-        date_regex=r"(?<=_)(\d{4})(\d{2})(\d{2})",
-
-        # Параметры геотрансформации (те же, что в отдельном коде)
-        target_epsg=32641,   # подставьте нужную UTM-зону / EPSG
-        target_res=10.0,
     )
 
     results = run_processing(cfg)

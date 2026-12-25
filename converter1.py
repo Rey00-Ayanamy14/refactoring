@@ -132,8 +132,9 @@ def warp_to_target(ds, cfg: ProcessingConfig):
 
 def compute_window_from_coords(ds, cfg: ProcessingConfig) -> Optional[Tuple[int, int, int, int]]:
     """
-    По метрическим координатам квадрата (cfg.clip_*) и геотрансформу снимка
-    вычисляет окно чтения (x_off, y_off, x_size, y_size).
+    Вычисляет окно чтения (x_off, y_off, x_size, y_size) по геотрансформу
+    снимка и границам cfg.left, cfg.right, cfg.bottom и cfg.top в целевой
+    системе координат.
     """
     gt = ds.GetGeoTransform()
     origin_x = gt[0]
@@ -204,7 +205,6 @@ def compute_window_from_coords(ds, cfg: ProcessingConfig) -> Optional[Tuple[int,
 
     return x_off, y_off, x_size, y_size
 
-
 def read_array_window(ds, window) -> np.ndarray:
     x_off, y_off, x_size, y_size = window
     band = ds.GetRasterBand(1)
@@ -215,14 +215,13 @@ def read_array_window(ds, window) -> np.ndarray:
 def compute_index_array(b1: np.ndarray, b2: np.ndarray) -> Optional[np.ndarray]:
     """
     Формула ((n2 - n1) / (n2 + n1)).
-    Если где-то знаменатель == 0, возвращаем None (архив пропускаем).
+    Если хотя бы один знаменатель равен нулю, возвращаем None для этой пары каналов.
     """
     denom = b2 + b1
     if np.any(denom == 0):
         return None
     idx = (b2 - b1) / denom
     return idx
-
 
 def extract_date_from_name(name: str, regex: str) -> Optional[datetime]:
     m = re.findall(regex, Path(name).stem)
@@ -418,7 +417,6 @@ def _plot_index_series(ax, res_list: List[ArchiveResult]):
     dates_num = np.array([d.toordinal() for d in dates_dt], dtype=float)
     vals = np.array([r.mean_value for r in res_list], dtype=float)
 
-    # точки
     ax.scatter(
         dates_dt,
         vals,
@@ -427,7 +425,6 @@ def _plot_index_series(ax, res_list: List[ArchiveResult]):
         alpha=0.8,
     )
 
-    # полином 2-го порядка
     if len(res_list) >= TREND_DEGREE + 1:
         coeffs = np.polyfit(dates_num, vals, deg=TREND_DEGREE)
         poly = np.poly1d(coeffs)
@@ -445,7 +442,6 @@ def _plot_index_series(ax, res_list: List[ArchiveResult]):
 
 
 def plot_results(results: List[ArchiveResult]):
-    # Группируем результаты по индексу
     by_index: Dict[str, List[ArchiveResult]] = {}
     for r in results:
         by_index.setdefault(r.index_name, []).append(r)
@@ -453,11 +449,9 @@ def plot_results(results: List[ArchiveResult]):
     plt.style.use("seaborn-v0_8-whitegrid")
     fig, ax = plt.subplots(figsize=(10, 5))
 
-    # Каждая серия отвечает за свои точки и аппроксимацию
     for res_list in by_index.values():
         _plot_index_series(ax, res_list)
 
-    # Общие настройки графика
     ax.set_title("Средний Индекс NDVI", fontsize=14)
     ax.set_xlabel("")
     ax.set_ylabel("")
@@ -471,13 +465,13 @@ def plot_results(results: List[ArchiveResult]):
             (y_max - y_min) * Y_PADDING_FRACTION
             if y_max > y_min
             else Y_PADDING_FLAT_SERIES
-        )        ax.set_ylim(y_min - pad, y_max + pad)
+        )
+        ax.set_ylim(y_min - pad, y_max + pad)
 
     ax.grid(True, which="major", linestyle="-", color="#dddddd", alpha=0.9)
     ax.grid(True, which="minor", linestyle=":", color="#eeeeee", alpha=0.7)
     ax.minorticks_on()
 
-    # Убираем легенду и верхнюю/правую рамки
     ax.legend_.remove() if ax.get_legend() else None
     for spine in ["top", "right"]:
         ax.spines[spine].set_visible(False)
@@ -502,17 +496,11 @@ def main():
         right=645100.00,
         bottom=6550000.00,
         top=6550100.00,
-        
-        # left=641000.00,
-        # right=641100.00,
-        # bottom=6500000.00,
-        # top=6500100.00,
 
         # Список индексов: пары каналов
         index_pairs=[
             (0, 1),  # (RED, NIR) -> ((NIR - RED) / (NIR + RED))
         ],
-
     )
 
     results = run_processing(cfg)
@@ -528,10 +516,7 @@ def main():
 
         # сохранение в JSON
         save_results_to_json(results, Path("results.json"))
-
-        # график в стиле примера
         plot_results(results)
-
 
 if __name__ == "__main__":
     main()

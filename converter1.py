@@ -4,7 +4,7 @@ import zipfile
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Tuple, Dict
+from typing import List, Optional, Tuple, Dict, NamedTuple, Union
 
 import fnmatch
 import numpy as np
@@ -22,6 +22,38 @@ TREND_DEGREE = 2
 TREND_SAMPLE_COUNT = 200
 Y_PADDING_FRACTION = 0.1
 Y_PADDING_FLAT_SERIES = 0.05
+
+@dataclass(frozen=True)
+class Bounds:
+    left: float
+    right: float
+    bottom: float
+    top: float
+
+    @classmethod
+    def from_edges(cls, x1: float, x2: float, y1: float, y2: float) -> "Bounds":
+        return cls(min(x1, x2), max(x1, x2), min(y1, y2), max(y1, y2))
+
+    def intersection(self, other: "Bounds") -> "Bounds":
+        return Bounds(
+            left=max(self.left, other.left),
+            right=min(self.right, other.right),
+            bottom=max(self.bottom, other.bottom),
+            top=min(self.top, other.top),
+        )
+
+    @property
+    def is_empty(self) -> bool:
+        return self.left >= self.right or self.bottom >= self.top
+
+
+class PixelWindow(NamedTuple):
+    x_offset: int
+    y_offset: int
+    width: int
+    height: int
+
+
 
 
 @dataclass
@@ -130,7 +162,7 @@ def warp_to_target(ds, cfg: ProcessingConfig):
     return warped_ds
 
 
-def compute_window_from_coords(ds, cfg: ProcessingConfig) -> Optional[Tuple[int, int, int, int]]:
+def compute_window_from_coords(ds, cfg: ProcessingConfig) -> Optional[PixelWindow]:
     """
     Вычисляет окно чтения (x_off, y_off, x_size, y_size) по геотрансформу
     снимка и границам cfg.left, cfg.right, cfg.bottom и cfg.top в целевой
@@ -145,44 +177,36 @@ def compute_window_from_coords(ds, cfg: ProcessingConfig) -> Optional[Tuple[int,
     width = ds.RasterXSize
     height = ds.RasterYSize
 
-    # Границы снимка в метрах
-    img_min_x = origin_x
-    img_max_x = origin_x + width * pixel_w
-    img_max_y = origin_y
-    img_min_y = origin_y + height * pixel_h  # pixel_h < 0
+    image_bounds = Bounds.from_edges(
+        origin_x,
+        origin_x + width * pixel_w,
+        origin_y + height * pixel_h,
+        origin_y,
+    )
+    requested_bounds = Bounds.from_edges(
+        cfg.left,
+        cfg.right,
+        cfg.bottom,
+        cfg.top,
+    )
+    overlap = image_bounds.intersection(requested_bounds)
 
-    # Нормализуем (left/right, bottom/top)
-    img_left = min(img_min_x, img_max_x)
-    img_right = max(img_min_x, img_max_x)
-    img_bottom = min(img_min_y, img_max_y)
-    img_top = max(img_min_y, img_max_y)
-
-    roi_left = min(cfg.left, cfg.right)
-    roi_right = max(cfg.left, cfg.right)
-    roi_bottom = min(cfg.bottom, cfg.top)
-    roi_top = max(cfg.bottom, cfg.top)
-
-    # Пересечение
-    inter_left = max(img_left, roi_left)
-    inter_right = min(img_right, roi_right)
-    inter_bottom = max(img_bottom, roi_bottom)
-    inter_top = min(img_top, roi_top)
-
-    if inter_left >= inter_right or inter_bottom >= inter_top:
+    if overlap.is_empty:
         print(
             "[WARN] Координаты не пересекаются с тайлом.\n"
-            f"  Снимок:   left={img_left:.2f}, right={img_right:.2f}, "
-            f"bottom={img_bottom:.2f}, top={img_top:.2f}\n"
-            f"  Запрош.:  left={roi_left:.2f}, right={roi_right:.2f}, "
-            f"bottom={roi_bottom:.2f}, top={roi_top:.2f}\n"
+            f"  Снимок:   left={image_bounds.left:.2f}, right={image_bounds.right:.2f}, "
+            f"bottom={image_bounds.bottom:.2f}, top={image_bounds.top:.2f}\n"
+            f"  Запрош.:  left={requested_bounds.left:.2f}, "
+            f"right={requested_bounds.right:.2f}, "
+            f"bottom={requested_bounds.bottom:.2f}, top={requested_bounds.top:.2f}\n"
             f"  Совпадающие (предложение): НЕТ пересечения."
         )
         return None
 
     print(
         f"[INFO] Предлагаемые совпадающие координаты пересечения:\n"
-        f"  left={inter_left:.2f}, right={inter_right:.2f}, "
-        f"bottom={inter_bottom:.2f}, top={inter_top:.2f}"
+        f"  left={overlap.left:.2f}, right={overlap.right:.2f}, "
+        f"bottom={overlap.bottom:.2f}, top={overlap.top:.2f}"
     )
 
     # Переводим пересечение в пиксели
@@ -191,8 +215,8 @@ def compute_window_from_coords(ds, cfg: ProcessingConfig) -> Optional[Tuple[int,
         row = int((y - origin_y) / pixel_h)
         return col, row
 
-    x_off_min, y_off_max = world_to_pixel(inter_left, inter_bottom)
-    x_off_max, y_off_min = world_to_pixel(inter_right, inter_top)
+    x_off_min, y_off_max = world_to_pixel(overlap.left, overlap.bottom)
+    x_off_max, y_off_min = world_to_pixel(overlap.right, overlap.top)
 
     x_off = max(0, min(x_off_min, x_off_max))
     y_off = max(0, min(y_off_min, y_off_max))
@@ -203,14 +227,29 @@ def compute_window_from_coords(ds, cfg: ProcessingConfig) -> Optional[Tuple[int,
         print("[WARN] Пересечение вырождено после перевода в пиксели.")
         return None
 
-    return x_off, y_off, x_size, y_size
+    return PixelWindow(
+        x_offset=x_off,
+        y_offset=y_off,
+        width=x_size,
+        height=y_size,
+    )
 
-def read_array_window(ds, window) -> np.ndarray:
-    x_off, y_off, x_size, y_size = window
+def read_array_window(
+    ds,
+    window: Union[PixelWindow, Tuple[int, int, int, int]],
+) -> np.ndarray:
+    if not isinstance(window, PixelWindow):
+        x_offset, y_offset, width, height = window
+        window = PixelWindow(x_offset, y_offset, width, height)
+
     band = ds.GetRasterBand(1)
-    arr = band.ReadAsArray(x_off, y_off, x_size, y_size)
+    arr = band.ReadAsArray(
+        window.x_offset,
+        window.y_offset,
+        window.width,
+        window.height,
+    )
     return arr.astype(np.float32)
-
 
 def compute_index_array(b1: np.ndarray, b2: np.ndarray) -> Optional[np.ndarray]:
     """
@@ -274,7 +313,7 @@ def validate_dataset_grid(zip_path: Path, datasets: Dict[int, gdal.Dataset]) -> 
 
 def read_band_arrays(
     datasets: Dict[int, gdal.Dataset],
-    window: Tuple[int, int, int, int],
+    window: PixelWindow,
 ) -> Dict[int, np.ndarray]:
     """Читает рассчитанное окно для каждого канала."""
     arrays: Dict[int, np.ndarray] = {}

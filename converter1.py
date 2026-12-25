@@ -1,0 +1,504 @@
+import re
+import glob
+import zipfile
+import warnings
+from dataclasses import dataclass
+from pathlib import Path
+from typing import List, Optional, Tuple, Dict
+
+import fnmatch
+import numpy as np
+import matplotlib.pyplot as plt
+from osgeo import gdal, osr
+from datetime import datetime
+from concurrent.futures import ProcessPoolExecutor, as_completed
+import json
+import matplotlib.dates as mdates
+
+warnings.filterwarnings("ignore")
+gdal.UseExceptions()
+
+
+@dataclass
+class ProcessingConfig:
+    root_folder: Path
+    zip_mask: str = "*.zip"
+    processes: int = 4
+
+    # Имена файлов jp2 (шаблоны, по которым ищем в IMG_DATA)
+    band_patterns: List[str] = None  # например ["*B04.jp2", "*B08.jp2"]
+
+    # Метрические координаты окна обрезки в целевой СК
+    left: float = 0.0
+    right: float = 0.0
+    bottom: float = 0.0
+    top: float = 0.0
+
+    # Пары каналов для индексов: индексы в band_patterns
+    # Например [(0, 1)] => ((band[1] - band[0]) / (band[1] + band[0]))
+    index_pairs: List[Tuple[int, int]] = None
+
+    # Постфикс / шаблон даты в имени архива
+    date_regex: str = r"(?<=_)(\d{4})(\d{2})(\d{2})"
+
+    # Параметры геометрической трансформации
+    target_epsg: int = 32641   # целевая СК (метры)
+    target_res: float = 10.0   # размер пиксела в метрах
+
+
+@dataclass
+class ArchiveResult:
+    date: datetime
+    archive_name: str
+    index_name: str
+    mean_value: float
+
+
+def find_archives(cfg: ProcessingConfig) -> List[Path]:
+    pattern = str(cfg.root_folder / cfg.zip_mask)
+    return [Path(p) for p in glob.glob(pattern)]
+
+
+def list_jp2_paths_in_zip(zip_path: Path, band_patterns: List[str]) -> Dict[int, str]:
+    """
+    Возвращает словарь {index_in_band_patterns: internal_path_in_zip}
+    только для файлов в IMG_DATA, соответствующих маскам band_patterns.
+    """
+    result: Dict[int, str] = {}
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        names = zf.namelist()
+        norm_names = [n.replace("\\", "/") for n in names]
+
+        for i, pat in enumerate(band_patterns):
+            for name in norm_names:
+                if "IMG_DATA" not in name:
+                    continue
+                filename = name.split("/")[-1]
+                if fnmatch.fnmatch(filename, pat):
+                    result[i] = name
+                    break
+    return result
+
+
+def open_band_from_zip(zip_path: Path, internal_path: str):
+    """
+    Открывает band из zip через /vsizip/ и возвращает GDAL Dataset.
+    """
+    vsipath = f"/vsizip/{zip_path.as_posix()}/{internal_path}"
+    ds = gdal.Open(vsipath, gdal.GA_ReadOnly)
+    if ds is None:
+        raise RuntimeError(f"Не удалось открыть {vsipath}")
+    return ds
+
+
+def warp_to_target(ds, cfg: ProcessingConfig):
+    """
+    Геометрически трансформирует источник в целевую СК (target_epsg)
+    и на сетку с заданным разрешением (target_res).
+    Возвращает GDAL Dataset (VRT в памяти).
+    """
+    dst_srs = osr.SpatialReference()
+    dst_srs.ImportFromEPSG(cfg.target_epsg)
+
+    warped_ds = gdal.Warp(
+        "",
+        ds,
+        format="VRT",
+        dstSRS=dst_srs.ExportToWkt(),
+        xRes=cfg.target_res,
+        yRes=cfg.target_res,
+        resampleAlg=gdal.GRA_Bilinear,
+        multithread=True,
+        errorThreshold=0.0,
+        targetAlignedPixels=True,
+    )
+    if warped_ds is None:
+        raise RuntimeError("gdal.Warp вернул None")
+    return warped_ds
+
+
+def compute_window_from_coords(ds, cfg: ProcessingConfig) -> Optional[Tuple[int, int, int, int]]:
+    """
+    По метрическим координатам квадрата (cfg.clip_*) и геотрансформу снимка
+    вычисляет окно чтения (x_off, y_off, x_size, y_size).
+    """
+    gt = ds.GetGeoTransform()
+    origin_x = gt[0]
+    pixel_w = gt[1]
+    origin_y = gt[3]
+    pixel_h = gt[5]
+
+    width = ds.RasterXSize
+    height = ds.RasterYSize
+
+    # Границы снимка в метрах
+    img_min_x = origin_x
+    img_max_x = origin_x + width * pixel_w
+    img_max_y = origin_y
+    img_min_y = origin_y + height * pixel_h  # pixel_h < 0
+
+    # Нормализуем (left/right, bottom/top)
+    img_left = min(img_min_x, img_max_x)
+    img_right = max(img_min_x, img_max_x)
+    img_bottom = min(img_min_y, img_max_y)
+    img_top = max(img_min_y, img_max_y)
+
+    roi_left = min(cfg.left, cfg.right)
+    roi_right = max(cfg.left, cfg.right)
+    roi_bottom = min(cfg.bottom, cfg.top)
+    roi_top = max(cfg.bottom, cfg.top)
+
+    # Пересечение
+    inter_left = max(img_left, roi_left)
+    inter_right = min(img_right, roi_right)
+    inter_bottom = max(img_bottom, roi_bottom)
+    inter_top = min(img_top, roi_top)
+
+    if inter_left >= inter_right or inter_bottom >= inter_top:
+        print(
+            "[WARN] Координаты не пересекаются с тайлом.\n"
+            f"  Снимок:   left={img_left:.2f}, right={img_right:.2f}, "
+            f"bottom={img_bottom:.2f}, top={img_top:.2f}\n"
+            f"  Запрош.:  left={roi_left:.2f}, right={roi_right:.2f}, "
+            f"bottom={roi_bottom:.2f}, top={roi_top:.2f}\n"
+            f"  Совпадающие (предложение): НЕТ пересечения."
+        )
+        return None
+
+    print(
+        f"[INFO] Предлагаемые совпадающие координаты пересечения:\n"
+        f"  left={inter_left:.2f}, right={inter_right:.2f}, "
+        f"bottom={inter_bottom:.2f}, top={inter_top:.2f}"
+    )
+
+    # Переводим пересечение в пиксели
+    def world_to_pixel(x, y):
+        col = int((x - origin_x) / pixel_w)
+        row = int((y - origin_y) / pixel_h)
+        return col, row
+
+    x_off_min, y_off_max = world_to_pixel(inter_left, inter_bottom)
+    x_off_max, y_off_min = world_to_pixel(inter_right, inter_top)
+
+    x_off = max(0, min(x_off_min, x_off_max))
+    y_off = max(0, min(y_off_min, y_off_max))
+    x_size = min(width - x_off, abs(x_off_max - x_off_min))
+    y_size = min(height - y_off, abs(y_off_max - y_off_min))
+
+    if x_size <= 0 or y_size <= 0:
+        print("[WARN] Пересечение вырождено после перевода в пиксели.")
+        return None
+
+    return x_off, y_off, x_size, y_size
+
+
+def read_array_window(ds, window) -> np.ndarray:
+    x_off, y_off, x_size, y_size = window
+    band = ds.GetRasterBand(1)
+    arr = band.ReadAsArray(x_off, y_off, x_size, y_size)
+    return arr.astype(np.float32)
+
+
+def compute_index_array(b1: np.ndarray, b2: np.ndarray) -> Optional[np.ndarray]:
+    """
+    Формула ((n2 - n1) / (n2 + n1)).
+    Если где-то знаменатель == 0, возвращаем None (архив пропускаем).
+    """
+    denom = b2 + b1
+    if np.any(denom == 0):
+        return None
+    idx = (b2 - b1) / denom
+    return idx
+
+
+def extract_date_from_name(name: str, regex: str) -> Optional[datetime]:
+    m = re.findall(regex, Path(name).stem)
+    if not m:
+        return None
+    y, mo, d = m[0]
+    return datetime(int(y), int(mo), int(d))
+
+
+def process_one_archive(zip_path: Path, cfg: ProcessingConfig) -> List[ArchiveResult]:
+    results: List[ArchiveResult] = []
+
+    try:
+        band_map = list_jp2_paths_in_zip(zip_path, cfg.band_patterns)
+    except Exception as e:
+        print(f"[WARN] Не удалось прочитать содержимое {zip_path.name}: {e}")
+        return results
+
+    if len(band_map) < len(cfg.band_patterns):
+        print(f"[WARN] Пропуск {zip_path.name}: не найдены все нужные jp2 в IMG_DATA")
+        return results
+
+    # Открываем и трансформируем все нужные каналы
+    datasets: Dict[int, gdal.Dataset] = {}
+    try:
+        for idx, internal in band_map.items():
+            src_ds = open_band_from_zip(zip_path, internal)
+            warped_ds = warp_to_target(src_ds, cfg)
+            src_ds = None
+            datasets[idx] = warped_ds
+    except Exception as e:
+        print(f"[WARN] Пропуск {zip_path.name}: ошибка открытия/трансформации band: {e}")
+        # освобождаем всё, что успели создать
+        for ds in datasets.values():
+            ds = None
+        return results
+
+    # Проверяем совместимость размеров и геотрансформов (после Warp должны совпадать)
+    base_idx = min(datasets.keys())
+    base_ds = datasets[base_idx]
+    base_gt = base_ds.GetGeoTransform()
+    base_w, base_h = base_ds.RasterXSize, base_ds.RasterYSize
+
+    for i, ds in datasets.items():
+        if i == base_idx:
+            continue
+        if ds.RasterXSize != base_w or ds.RasterYSize != base_h:
+            print(
+                f"[WARN] Пропуск {zip_path.name}: размеры каналов не совпадают "
+                f"(канал {i}: {ds.RasterXSize}x{ds.RasterYSize}, базовый: {base_w}x{base_h})"
+            )
+            for d in datasets.values():
+                d = None
+            return results
+        if ds.GetGeoTransform() != base_gt:
+            print(
+                f"[WARN] Пропуск {zip_path.name}: геотрансформы каналов не совпадают даже после Warp."
+            )
+            for d in datasets.values():
+                d = None
+            return results
+
+    # Считаем окно обрезки по координатам в целевой СК
+    window = compute_window_from_coords(base_ds, cfg)
+    if window is None:
+        print(f"[WARN] Пропуск {zip_path.name}: нет валидного окна обрезки")
+        for d in datasets.values():
+            d = None
+        return results
+
+    # Читаем окно для всех каналов
+    arrays: Dict[int, np.ndarray] = {}
+    for i, ds in datasets.items():
+        arrays[i] = read_array_window(ds, window)
+
+    # Считаем индексы
+    for (i1, i2) in cfg.index_pairs:
+        if i1 not in arrays or i2 not in arrays:
+            print(
+                f"[WARN] Пропуск индекса ({i1},{i2}) в {zip_path.name}: нет соответствующих каналов"
+            )
+            continue
+        b1 = arrays[i1]
+        b2 = arrays[i2]
+        idx_arr = compute_index_array(b1, b2)
+        if idx_arr is None:
+            print(
+                f"[WARN] Пропуск архива {zip_path.name} для индекса ({i1},{i2}): "
+                "в формуле denominator == 0 (None)"
+            )
+            continue
+
+        mean_val = float(np.mean(idx_arr))
+        date_obj = extract_date_from_name(zip_path.name, cfg.date_regex)
+        if date_obj is None:
+            print(
+                f"[WARN] Не удалось извлечь дату из имени {zip_path.name}, "
+                "используем текущее время."
+            )
+            date_obj = datetime.now()
+
+        index_name = f"({cfg.band_patterns[i1]} -> {cfg.band_patterns[i2]})"
+        results.append(
+            ArchiveResult(
+                date=date_obj,
+                archive_name=zip_path.name,
+                index_name=index_name,
+                mean_value=mean_val,
+            )
+        )
+
+    for ds in datasets.values():
+        ds = None
+
+    return results
+
+
+def run_processing(cfg: ProcessingConfig) -> List[ArchiveResult]:
+    archives = find_archives(cfg)
+    if not archives:
+        print("[INFO] Архивы .zip не найдены. Работа завершена.")
+        return []
+
+    print(f"[INFO] Найдено архивов: {len(archives)}")
+
+    all_results: List[ArchiveResult] = []
+    with ProcessPoolExecutor(max_workers=cfg.processes) as executor:
+        future_to_zip = {
+            executor.submit(process_one_archive, z, cfg): z for z in archives
+        }
+        for future in as_completed(future_to_zip):
+            z = future_to_zip[future]
+            try:
+                res = future.result()
+                all_results.extend(res)
+            except Exception as e:
+                print(f"[WARN] Ошибка при обработке {z.name}: {e}")
+
+    if not all_results:
+        print("[INFO] Не получено ни одного результата (все архивы пропущены).")
+        return []
+
+    all_results.sort(key=lambda r: r.date)
+    return all_results
+
+
+def save_results_to_json(results: List[ArchiveResult], path: Path = Path("results.json")):
+    data = [
+        {
+            "date": r.date.strftime("%Y-%m-%d"),
+            "date_human": r.date.strftime("%d.%m.%y"),
+            "archive": r.archive_name,
+            "index": r.index_name,
+            "mean": r.mean_value,
+        }
+        for r in results
+    ]
+    with path.open("w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+    print(f"[INFO] Сохранено {len(results)} записей в {path}")
+
+
+def plot_results(results: List[ArchiveResult]):
+    # группируем по индексу, но стиль делаем как на примере:
+    # одна серия точек + одна пунктирная аппроксимация для каждой группы
+    by_index: Dict[str, List[ArchiveResult]] = {}
+    for r in results:
+        by_index.setdefault(r.index_name, []).append(r)
+
+    plt.style.use("seaborn-v0_8-whitegrid")
+
+    fig, ax = plt.subplots(figsize=(10, 5))
+
+    for idx_name, res_list in by_index.items():
+        res_list = sorted(res_list, key=lambda r: r.date)
+
+        dates_dt = [r.date for r in res_list]
+        dates_num = np.array([d.toordinal() for d in dates_dt], dtype=float)
+        vals = np.array([r.mean_value for r in res_list], dtype=float)
+
+        # точки
+        ax.scatter(
+            dates_dt,
+            vals,
+            color="#1f77b4",
+            s=25,
+            alpha=0.8,
+        )
+
+        # полином 2-го порядка
+        if len(res_list) >= 3:
+            coeffs = np.polyfit(dates_num, vals, deg=2)
+            poly = np.poly1d(coeffs)
+            d_lin = np.linspace(dates_num.min(), dates_num.max(), 200)
+            v_lin = poly(d_lin)
+            d_lin_dt = [datetime.fromordinal(int(d)) for d in d_lin]
+
+            ax.plot(
+                d_lin_dt,
+                v_lin,
+                color="#1f77b4",
+                linestyle=":",
+                linewidth=1.5,
+            )
+
+    # оформление в стиле примера
+    ax.set_title("Средний Индекс NDVI", fontsize=14)
+    ax.set_xlabel("")
+    ax.set_ylabel("")
+
+    # формат дат как 03.05.25
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%d.%m.%y"))
+
+    # лёгкие границы по Y
+    all_vals = np.array([r.mean_value for r in results], dtype=float)
+    if all_vals.size > 0:
+        y_min = float(all_vals.min())
+        y_max = float(all_vals.max())
+        pad = (y_max - y_min) * 0.1 if y_max > y_min else 0.05
+        ax.set_ylim(y_min - pad, y_max + pad)
+
+    # сетка
+    ax.grid(True, which="major", linestyle="-", color="#dddddd", alpha=0.9)
+    ax.grid(True, which="minor", linestyle=":", color="#eeeeee", alpha=0.7)
+    ax.minorticks_on()
+
+    # убираем легенду (как на картинке) и лишние рамки
+    ax.legend_.remove() if ax.get_legend() else None
+    for spine in ["top", "right"]:
+        ax.spines[spine].set_visible(False)
+
+    fig.autofmt_xdate()
+    plt.tight_layout()
+    plt.show()
+
+
+def main():
+    cfg = ProcessingConfig(
+        root_folder=Path(r"Z:\Sentinel"),
+        zip_mask="*.zip",
+        processes=8,
+
+        # Каналы (по именам файлов в IMG_DATA)
+        band_patterns=[
+            "*B04.jp2",  # index 0, RED
+            "*B08.jp2",  # index 1, NIR
+        ],
+
+        # Метрические координаты окна обрезки в целевой СК (target_epsg)
+        left=645000.00,
+        right=645100.00,
+        bottom=6550000.00,
+        top=6550100.00,
+        
+        # left=641000.00,
+        # right=641100.00,
+        # bottom=6500000.00,
+        # top=6500100.00,
+
+        # Список индексов: пары каналов
+        index_pairs=[
+            (0, 1),  # (RED, NIR) -> ((NIR - RED) / (NIR + RED))
+        ],
+
+        date_regex=r"(?<=_)(\d{4})(\d{2})(\d{2})",
+
+        # Параметры геотрансформации (те же, что в отдельном коде)
+        target_epsg=32641,   # подставьте нужную UTM-зону / EPSG
+        target_res=10.0,
+    )
+
+    results = run_processing(cfg)
+
+    if results:
+        # печать в консоль
+        print("\n[INFO] Итоговые средние значения:")
+        for r in results:
+            print(
+                f"{r.date.strftime('%d.%m.%Y')} | {r.archive_name:50s} | "
+                f"{r.index_name:30s} | mean={r.mean_value:.6f}"
+            )
+
+        # сохранение в JSON
+        save_results_to_json(results, Path("results.json"))
+
+        # график в стиле примера
+        plot_results(results)
+
+
+if __name__ == "__main__":
+    main()

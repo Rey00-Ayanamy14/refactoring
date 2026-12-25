@@ -66,19 +66,27 @@ def list_jp2_paths_in_zip(zip_path: Path, band_patterns: List[str]) -> Dict[int,
     """
     result: Dict[int, str] = {}
     with zipfile.ZipFile(zip_path, "r") as zf:
-        names = zf.namelist()
-        norm_names = [n.replace("\\", "/") for n in names]
+        names = [name.replace("\\", "/") for name in zf.namelist()]
 
-        for i, pat in enumerate(band_patterns):
-            for name in norm_names:
-                if "IMG_DATA" not in name:
-                    continue
-                filename = name.split("/")[-1]
-                if fnmatch.fnmatch(filename, pat):
-                    result[i] = name
-                    break
+    candidates = [
+        (name, name.rsplit("/", 1)[-1])
+        for name in names
+        if "IMG_DATA" in name
+    ]
+
+    for i, pattern in enumerate(band_patterns):
+        match = next(
+            (
+                name
+                for name, filename in candidates
+                if fnmatch.fnmatch(filename, pattern)
+            ),
+            None,
+        )
+        if match is not None:
+            result[i] = match
+
     return result
-
 
 def open_band_from_zip(zip_path: Path, internal_path: str):
     """
